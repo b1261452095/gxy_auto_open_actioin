@@ -1,0 +1,32 @@
+name: Guanxingyun Server Monitor
+
+on:
+  schedule:
+    # 每 15 分钟运行一次（GitHub 最低支持每 5 分钟，即 */5 * * * *）
+    - cron: '*/15 * * * *'
+  workflow_dispatch: # 允许在网页上手动点击“立即运行”测试
+
+jobs:
+  check-and-power-on:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install requests
+        run: pip install requests
+
+      - name: Run monitor script
+        env:
+          GXY_ACCOUNT: ${{ secrets.GXY_ACCOUNT }}
+          GXY_API_KEY: ${{ secrets.GXY_API_KEY }}
+          GXY_HOST_ID: ${{ secrets.GXY_HOST_ID }}
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+          DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+          DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+        run: python monitor.py
