@@ -2,9 +2,29 @@ import base64
 import hashlib
 import hmac
 import os
+import socket
 import time
 import urllib.parse
 import requests
+
+
+def load_dotenv(path=".env"):
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), path)
+    if not os.path.isfile(env_path):
+        return
+    with open(env_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k:
+                os.environ.setdefault(k, v)
+
+
+load_dotenv()
 
 # 从 GitHub Secrets 读取配置
 BASE_URL = "https://www.guanxingyun.com"
@@ -17,6 +37,38 @@ HOST_IDS = [h.strip() for h in HOST_ID.split(",") if h.strip()]
 SERVERCHAN_SENDKEY = os.environ.get("SERVERCHAN_SENDKEY") or ""
 DINGTALK_WEBHOOK = os.environ.get("DINGTALK_WEBHOOK") or ""
 DINGTALK_SECRET = os.environ.get("DINGTALK_SECRET") or ""
+
+# 可选：探活目标映射，逗号分隔，例如 "27854=1.2.3.4:22,39907=http://1.2.3.5:8080/health"
+# 设为 "27854=auto" 时自动读取 /v1/hosts/:id 的 dedicatedip 和 port 做 TCP 探测
+def get_int_env(name, default, min_value=1):
+    raw = os.environ.get(name) or ""
+    if not raw.strip():
+        return default
+    try:
+        return max(min_value, int(raw.strip()))
+    except ValueError:
+        print(f"[WARN] 环境变量 {name}={raw!r} 无效，使用默认值 {default}")
+        return default
+
+
+PROBE_MAP_RAW = os.environ.get("GXY_PROBE_MAP") or ""
+PROBE_RETRIES = get_int_env("GXY_PROBE_RETRIES", 3, 1)
+PROBE_INTERVAL = get_int_env("GXY_PROBE_INTERVAL", 60, 0)
+PROBE_TIMEOUT = get_int_env("GXY_PROBE_TIMEOUT", 5, 1)
+
+
+def parse_probe_map(raw):
+    result = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if "=" in item:
+            k, v = item.split("=", 1)
+            if k.strip() and v.strip():
+                result[k.strip()] = v.strip()
+    return result
+
+
+PROBE_MAP = parse_probe_map(PROBE_MAP_RAW)
 
 
 def safe_json(resp):
@@ -91,14 +143,103 @@ def check_power_status(headers, host_id):
     )
 
 
-def power_on(headers, host_id):
-    url = f"{BASE_URL}/v1/hosts/{host_id}/module/on"
+def call_module_action(headers, host_id, action):
+    url = f"{BASE_URL}/v1/hosts/{host_id}/module/{action}"
     return safe_json(requests.put(url, headers=headers, timeout=10))
 
 
+def power_on(headers, host_id):
+    return call_module_action(headers, host_id, "on")
+
+
+def get_host_detail(headers, host_id):
+    url = f"{BASE_URL}/v1/hosts/{host_id}"
+    return safe_json(requests.get(url, headers=headers, timeout=10))
+
+
+def get_supported_actions(headers, host_id):
+    url = f"{BASE_URL}/v1/hosts/{host_id}/module"
+    res = safe_json(requests.get(url, headers=headers, timeout=10))
+    if res.get("status") != 200 or not isinstance(res.get("data"), list):
+        return set()
+    return {item.get("function") for item in res["data"] if isinstance(item, dict)}
+
+
+def hard_reboot(headers, host_id):
+    actions = get_supported_actions(headers, host_id)
+    if not actions or "hard_reboot" in actions:
+        return "hard_reboot", call_module_action(headers, host_id, "hard_reboot")
+    if "hard_off" in actions:
+        off_resp = call_module_action(headers, host_id, "hard_off")
+        time.sleep(8)
+        on_resp = call_module_action(headers, host_id, "on")
+        return "hard_off+on", {"hard_off": off_resp, "on": on_resp}
+    if "reboot" in actions:
+        return "reboot", call_module_action(headers, host_id, "reboot")
+    raise RuntimeError(f"主机不支持重启操作，可用操作: {sorted(actions)}")
+
+
+def resolve_probe_target(headers, host_id):
+    target = PROBE_MAP.get(host_id, "")
+    if not target or target.lower() != "auto":
+        return target
+    detail = get_host_detail(headers, host_id)
+    if detail.get("status") != 200 or not isinstance(detail.get("data"), dict):
+        raise RuntimeError(f"获取主机详情失败: {detail}")
+    data = detail["data"]
+    if isinstance(data.get("host"), dict):
+        data = data["host"]
+    status = data.get("domainstatus")
+    if status and status != "Active":
+        print(f"[{host_id}] 主机状态为 {status}，跳过探活。")
+        return ""
+    ip = data.get("dedicatedip")
+    port = data.get("port")
+    if not ip or not port:
+        raise RuntimeError(f"主机详情缺少 dedicatedip/port，请手动配置 GXY_PROBE_MAP")
+    return f"{ip}:{port}"
+
+
+def probe_once(target):
+    if target.startswith(("http://", "https://")):
+        resp = requests.get(target, timeout=PROBE_TIMEOUT)
+        if resp.status_code >= 500:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+        return
+    host, port_str = target.rsplit(":", 1)
+    with socket.create_connection((host.strip("[]"), int(port_str)), timeout=PROBE_TIMEOUT):
+        return
+
+
+def is_host_alive(host_id, target):
+    last_err = ""
+    for attempt in range(1, PROBE_RETRIES + 1):
+        try:
+            probe_once(target)
+            return True, ""
+        except Exception as e:
+            last_err = str(e)
+            print(f"[{host_id}] 探活失败 ({attempt}/{PROBE_RETRIES}) {target}: {last_err}")
+            if attempt < PROBE_RETRIES:
+                time.sleep(PROBE_INTERVAL)
+    return False, last_err
+
+
+def extract_power_state(status_resp):
+    data = status_resp.get("data", "")
+    if isinstance(data, dict):
+        return str(data.get("status", "")).strip().lower()
+    return str(data).strip().lower()
+
+
 def is_powered_off(status_resp):
-    raw_text = str(status_resp.get("data", "")).lower()
-    return any(flag in raw_text for flag in ["off", "stopped", "shutoff", "shutdown"])
+    state = extract_power_state(status_resp)
+    return state in {"off", "stopped", "shutoff", "shutdown"}
+
+
+def is_powered_on(status_resp):
+    state = extract_power_state(status_resp)
+    return state in {"on", "running"}
 
 
 def check_single_host(headers, host_id):
@@ -128,8 +269,29 @@ def check_single_host(headers, host_id):
                 f"- **开机接口返回**：`{on_resp}`"
             )
             notify(f"观星云服务器 ({host_id}) 异常关机，已触发自动开机", msg)
+    elif is_powered_on(res):
+        target = resolve_probe_target(headers, host_id)
+        if not target:
+            print(f"[{host_id}] 电源正常，未配置探活，无需操作。")
+            return
+        alive, err = is_host_alive(host_id, target)
+        if alive:
+            print(f"[{host_id}] 电源正常，探活通过 ({target})。")
+            return
+        action, rb_resp = hard_reboot(headers, host_id)
+        print(f"[{host_id}] 连续探活失败，已执行 {action}，返回: {rb_resp}")
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S (UTC)", time.gmtime())
+        msg = (
+            f"- **触发时间**：{now_str}\n"
+            f"- **主机 ID**：`{host_id}`\n"
+            f"- **探活目标**：`{target}`\n"
+            f"- **失败原因**：`{err}`\n"
+            f"- **执行动作**：`{action}`\n"
+            f"- **接口返回**：`{rb_resp}`"
+        )
+        notify(f"观星云服务器 ({host_id}) 疑似卡死，已触发 {action}", msg)
     else:
-        print(f"[{host_id}] 运行正常，无需操作。")
+        print(f"[{host_id}] 当前状态非开机/关机 ({res.get('data')})，跳过探活与操作。")
 
 
 def main():

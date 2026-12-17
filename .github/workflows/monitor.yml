@@ -26,6 +26,10 @@ jobs:
           GXY_ACCOUNT: ${{ secrets.GXY_ACCOUNT }}
           GXY_API_KEY: ${{ secrets.GXY_API_KEY }}
           GXY_HOST_ID: ${{ secrets.GXY_HOST_ID }}
+          GXY_PROBE_MAP: ${{ secrets.GXY_PROBE_MAP }}
+          GXY_PROBE_RETRIES: ${{ secrets.GXY_PROBE_RETRIES }}
+          GXY_PROBE_INTERVAL: ${{ secrets.GXY_PROBE_INTERVAL }}
+          GXY_PROBE_TIMEOUT: ${{ secrets.GXY_PROBE_TIMEOUT }}
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
           DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
