@@ -51,7 +51,10 @@ def get_int_env(name, default, min_value=1):
         return default
 
 
-PROBE_MAP_RAW = os.environ.get("GXY_PROBE_MAP") or ""
+PROBE_MAP_RAW = (
+    os.environ.get("GXY_PROBE_MAP")
+    or "27854=http://154.217.234.153:24320/d18e536554"
+)
 PROBE_RETRIES = get_int_env("GXY_PROBE_RETRIES", 3, 1)
 PROBE_INTERVAL = get_int_env("GXY_PROBE_INTERVAL", 60, 0)
 PROBE_TIMEOUT = get_int_env("GXY_PROBE_TIMEOUT", 5, 1)
